@@ -1,8 +1,37 @@
+import { useEffect, useRef } from "react";
 import { Sparkles } from "lucide-react";
 import Message from "./Message";
 import ChatInput from "./ChatInput";
 
 function ChatWindow({ messages, onSend, loading }) {
+  const messagesAreaRef = useRef(null);
+  const shouldAutoScrollRef = useRef(true);
+
+  const handleScroll = () => {
+    const el = messagesAreaRef.current;
+    if (!el) return;
+
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    shouldAutoScrollRef.current = distanceFromBottom < 100;
+  };
+
+  useEffect(() => {
+    const el = messagesAreaRef.current;
+    if (!el) return;
+
+    const lastMessage = messages[messages.length - 1];
+    if (lastMessage?.role === "user") {
+      shouldAutoScrollRef.current = true;
+    }
+
+    if (shouldAutoScrollRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages, loading]);
+
+  const showThinking =
+    loading && messages[messages.length - 1]?.role !== "assistant";
+
   return (
     <main className="chat-window">
       <header className="chat-header">
@@ -13,7 +42,11 @@ function ChatWindow({ messages, onSend, loading }) {
         </span>
       </header>
 
-      <div className="messages-area">
+      <div
+        className="messages-area"
+        ref={messagesAreaRef}
+        onScroll={handleScroll}
+      >
         {messages.length === 0 ? (
           <div className="welcome">
             <div className="welcome-icon">
@@ -29,7 +62,7 @@ function ChatWindow({ messages, onSend, loading }) {
           ))
         )}
 
-        {loading && <div className="typing">RIOT is thinking...</div>}
+        {showThinking && <div className="typing">RIOT is thinking...</div>}
       </div>
 
       <div className="input-section">

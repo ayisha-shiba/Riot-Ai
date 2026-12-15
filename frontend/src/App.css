@@ -167,6 +167,7 @@
   max-width: 75%;
   line-height: 1.6;
   overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .user-bubble {

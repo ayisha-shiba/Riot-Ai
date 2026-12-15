@@ -1,6 +1,16 @@
-import { useState } from "react";
+
+import { useEffect, useState } from "react";
+import { flushSync } from "react-dom";
+
 import Sidebar from "./components/Sidebar";
 import ChatWindow from "./components/ChatWindow";
+
+import {
+  sendMessage as sendChatMessage,
+  getConversations,
+  getConversation,
+} from "./services/chatService";
+
 import "./App.css";
 
 function App() {
@@ -9,73 +19,174 @@ function App() {
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(false);
 
+  // Load saved conversations when RIOT opens
+  useEffect(() => {
+    const loadConversations = async () => {
+      try {
+        const data = await getConversations();
+        setConversations(data);
+      } catch (error) {
+        console.error("Failed to load conversations:", error);
+      }
+    };
+
+    loadConversations();
+  }, []);
+
+  // Create a new chat
   const createNewChat = () => {
+    if (loading) return;
+
     setActiveChat(null);
     setMessages([]);
   };
 
-  const selectChat = (id) => {
-    const selected = conversations.find((chat) => chat.id === id);
+  // Retrieve and open an existing conversation
+  const selectChat = async (id) => {
+    if (loading) return;
 
-    if (selected) {
-      setActiveChat(id);
-      setMessages(selected.messages);
+    try {
+      setLoading(true);
+
+      const conversation = await getConversation(id);
+
+      setActiveChat(conversation.id);
+      setMessages(conversation.messages);
+
+    } catch (error) {
+      console.error("Failed to retrieve conversation:", error);
+    } finally {
+      setLoading(false);
     }
   };
 
-  const sendMessage = async (text) => {
-    const chatId = activeChat || Date.now();
+  // Add or update a conversation in the sidebar
+  const updateConversation = (
+    chatId,
+    title,
+    updatedMessages
+  ) => {
+    setConversations((previous) => {
+      const existing = previous.find(
+        (chat) => chat.id === chatId
+      );
 
-    const userMessage = {
-      role: "user",
-      content: text,
-    };
+      if (!existing) {
+        return [
+          {
+            id: chatId,
+            title,
+            messages: updatedMessages,
+          },
+          ...previous,
+        ];
+      }
 
-    const updatedMessages = [...messages, userMessage];
-
-    setMessages(updatedMessages);
-    setActiveChat(chatId);
-    setLoading(true);
-
-    let currentConversations = conversations;
-
-    if (!activeChat) {
-      const newChat = {
-        id: chatId,
-        title: text.slice(0, 30),
-        messages: updatedMessages,
-      };
-
-      currentConversations = [...conversations, newChat];
-      setConversations(currentConversations);
-    } else {
-      currentConversations = conversations.map((chat) =>
+      return previous.map((chat) =>
         chat.id === chatId
-          ? { ...chat, messages: updatedMessages }
+          ? {
+              ...chat,
+              title,
+              messages: updatedMessages,
+            }
           : chat
       );
-      setConversations(currentConversations);
-    }
+    });
+  };
+
+  // Send message and receive streamed response
+  const sendMessage = async (text) => {
+    const trimmedText = text.trim();
+
+    if (!trimmedText || loading) return;
+
+    const conversationId = activeChat;
+    const title = trimmedText.slice(0, 30);
+
+    const updatedMessages = [
+      ...messages,
+      {
+        role: "user",
+        content: trimmedText,
+      },
+    ];
+
+    let streamedReply = "";
+
+    setMessages(updatedMessages);
+    setLoading(true);
 
     try {
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const result = await sendChatMessage(
+        trimmedText,
+        conversationId,
+        (chunk) => {
+          streamedReply += chunk;
 
-      const aiMessage = {
-        role: "assistant",
-        content: `Hello! I'm RIOT. I received your message: "${text}". My AI connection will be enabled once we configure the API.`,
-      };
+          const streamingMessages = [
+            ...updatedMessages,
+            {
+              role: "assistant",
+              content: streamedReply,
+            },
+          ];
 
-      const finalMessages = [...updatedMessages, aiMessage];
+          flushSync(() => {
+            setMessages(streamingMessages);
+          });
+        }
+      );
+
+      const finalReply = result.reply || streamedReply;
+      const realConversationId = result.conversationId;
+
+      if (!finalReply || !realConversationId) {
+        throw new Error("RIOT returned an incomplete response");
+      }
+
+      const finalMessages = [
+        ...updatedMessages,
+        {
+          role: "assistant",
+          content: finalReply,
+        },
+      ];
+
+      setActiveChat(realConversationId);
+      setMessages(finalMessages);
+
+      updateConversation(
+        realConversationId,
+        title,
+        finalMessages
+      );
+
+    } catch (error) {
+      console.error("RIOT STREAMING ERROR:", error);
+
+      const errorContent = streamedReply
+        ? streamedReply + "\n\n[Response interrupted. Please try again.]"
+        : error.message || "Unable to connect to RIOT.";
+
+      const finalMessages = [
+        ...updatedMessages,
+        {
+          role: "assistant",
+          content: errorContent,
+        },
+      ];
 
       setMessages(finalMessages);
 
-      setConversations((previous) =>
-        previous.map((chat) =>
-          chat.id === chatId
-            ? { ...chat, messages: finalMessages }
-            : chat
-        )
-      );
+      // Refresh history because the user message may
+      // already have been persisted by the backend.
+      try {
+        const data = await getConversations();
+        setConversations(data);
+      } catch (refreshError) {
+        console.error("History refresh failed:", refreshError);
+      }
+
     } finally {
       setLoading(false);
     }

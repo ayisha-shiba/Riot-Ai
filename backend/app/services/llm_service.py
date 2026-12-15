@@ -6,6 +6,8 @@ from google.genai import errors, types
 from app.core.config import settings
 from app.services.prompt_service import RIOT_SYSTEM_PROMPT
 
+from app.schemas.chat import RIOTStructuredResponse
+
 logger = logging.getLogger(__name__)
 
 FALLBACK_FLASH_MODELS = (
@@ -96,3 +98,46 @@ async def generate_response_stream(message: str):
     if last_error is not None:
         raise last_error
     raise RuntimeError("Gemini returned an empty response")
+
+
+async def generate_structured_response(
+    message: str,
+) -> RIOTStructuredResponse:
+
+    response_schema = {
+        "type": "OBJECT",
+        "properties": {
+            "answer": {
+                "type": "STRING",
+                "description": "The main answer to the user's question",
+            },
+            "summary": {
+                "type": "STRING",
+                "description": "A short summary of the answer",
+            },
+            "suggestions": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "STRING",
+                },
+                "description": "Useful follow-up suggestions",
+            },
+        },
+        "required": ["answer", "summary", "suggestions"],
+    }
+
+    response = await client.aio.models.generate_content(
+        model=settings.GEMINI_MODEL,
+        contents=message,
+        config=types.GenerateContentConfig(
+            system_instruction=RIOT_SYSTEM_PROMPT,
+            response_mime_type="application/json",
+            response_schema=response_schema,
+            max_output_tokens=1024,
+        ),
+    )
+
+    if not response.text:
+        raise ValueError("Gemini returned an empty structured response")
+
+    return RIOTStructuredResponse.model_validate_json(response.text)
