@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import String, DateTime, func
+from sqlalchemy import Integer, String, Text, DateTime, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base
@@ -16,6 +16,16 @@ class Conversation(Base):
 
     title: Mapped[str | None] = mapped_column(
         String(255),
+        nullable=True
+    )
+
+    summary: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True
+    )
+
+    summary_last_message_id: Mapped[int | None] = mapped_column(
+        Integer,
         nullable=True
     )
 

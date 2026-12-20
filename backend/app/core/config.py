@@ -12,6 +12,45 @@ class Settings(BaseSettings):
     GEMINI_MODEL: str = "gemini-3.5-flash"
     DATABASE_URL: str
 
+    # Long-term conversational memory / summarization thresholds
+    SUMMARY_ENABLED: bool = True
+    SUMMARY_TRIGGER_MESSAGE_COUNT: int = 10
+    SUMMARY_KEEP_RECENT_MESSAGES: int = 4
+    SUMMARY_TRIGGER_TOKEN_COUNT: int = 3000
+    SUMMARY_MAX_OUTPUT_TOKENS: int = 512
+
+    # Token economics & context window budgets
+    MAX_INPUT_TOKENS: int = 12_000
+    MAX_OUTPUT_TOKENS: int = 1_024
+    MAX_USER_MESSAGE_TOKENS: int = 4_000
+    MAX_SUMMARY_TOKENS: int = 1_000
+    COMPRESSION_TRIGGER_TOKENS: int = 1_200
+
+    # LLM engineering defaults & retry policy
+    DEFAULT_PROMPT_TEMPLATE: str = "general"
+    DEFAULT_TEMPERATURE: float | None = None
+    DEFAULT_TOP_P: float | None = None
+    DEFAULT_TOP_K: int | None = None
+    DEFAULT_SEED: int | None = None
+    LLM_MAX_RETRIES: int = 2
+    LLM_TIMEOUT_SECONDS: float = 45.0
+    STRUCTURED_MAX_OUTPUT_TOKENS: int = 1_024
+    STRUCTURED_PARSE_RETRIES: int = 1
+
+    # Configurable pricing in USD per 1M tokens (input / output)
+    MODEL_PRICING_PER_MILLION: dict[str, dict[str, float]] = {
+        "gemini-3.5-flash": {"input": 0.30, "output": 2.50},
+        "gemini-3.5-flash-lite": {"input": 0.10, "output": 0.40},
+        "gemini-3.6-flash": {"input": 0.30, "output": 2.50},
+        "gemini-3.7-flash": {"input": 0.30, "output": 2.50},
+        "gemini-3.8-flash": {"input": 0.30, "output": 2.50},
+        "gemini-3.1-flash-lite": {"input": 0.10, "output": 0.40},
+        "gemini-2.5-flash": {"input": 0.30, "output": 2.50},
+        "gemini-2.5-pro": {"input": 1.25, "output": 10.00},
+    }
+    DEFAULT_INPUT_COST_PER_MILLION: float = 0.30
+    DEFAULT_OUTPUT_COST_PER_MILLION: float = 2.50
+
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env",
         env_file_encoding="utf-8",

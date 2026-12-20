@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import (
     String,
@@ -8,6 +9,7 @@ from sqlalchemy import (
     func,
     Index
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base
@@ -35,6 +37,12 @@ class Message(Base):
     content: Mapped[str] = mapped_column(
         Text,
         nullable=False
+    )
+
+    metadata_: Mapped[dict[str, Any] | None] = mapped_column(
+        "metadata",
+        JSONB,
+        nullable=True
     )
 
     created_at: Mapped[datetime] = mapped_column(

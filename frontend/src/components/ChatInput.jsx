@@ -1,16 +1,28 @@
 import { useState } from "react";
-import { ArrowUp } from "lucide-react";
+import { ArrowUp, Square } from "lucide-react";
 
-function ChatInput({ onSend, loading }) {
+function ChatInput({ onSend, onStop, loading }) {
   const [input, setInput] = useState("");
 
   const handleSubmit = (e) => {
     e.preventDefault();
 
-    if (!input.trim() || loading) return;
+    if (loading) {
+      onStop?.();
+      return;
+    }
+
+    if (!input.trim()) return;
 
     onSend(input.trim());
     setInput("");
+  };
+
+  const handleKeyDown = (e) => {
+    if (e.key === "Escape" && loading) {
+      e.preventDefault();
+      onStop?.();
+    }
   };
 
   return (
@@ -18,13 +30,31 @@ function ChatInput({ onSend, loading }) {
       <input
         value={input}
         onChange={(e) => setInput(e.target.value)}
-        placeholder="Message RIOT..."
+        onKeyDown={handleKeyDown}
+        placeholder={loading ? "Generating response... (Esc to stop)" : "Message RIOT..."}
         disabled={loading}
       />
 
-      <button type="submit" disabled={!input.trim() || loading}>
-        <ArrowUp size={20} />
-      </button>
+      {loading ? (
+        <button
+          type="button"
+          className="stop-button"
+          onClick={onStop}
+          title="Stop generating (Esc)"
+          aria-label="Stop generating"
+        >
+          <Square size={15} fill="currentColor" />
+        </button>
+      ) : (
+        <button
+          type="submit"
+          disabled={!input.trim()}
+          title="Send message"
+          aria-label="Send message"
+        >
+          <ArrowUp size={20} />
+        </button>
+      )}
     </form>
   );
 }
