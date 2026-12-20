@@ -11,6 +11,26 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str
     GEMINI_MODEL: str = "gemini-3.5-flash"
     DATABASE_URL: str
+    DB_ECHO: bool = False
+
+    # Production security & access control
+    APP_ENV: str = "development"
+    CORS_ORIGINS: list[str] = ["http://localhost:5173"]
+    API_ACCESS_TOKEN: str | None = None
+    PROMPT_INJECTION_BLOCK_MODE: bool = False
+    MAX_REQUEST_CHARS: int = 40_000
+
+    # Rate limiting & API cost controls
+    RATE_LIMIT_CHAT: str = "10/minute"
+    RATE_LIMIT_READ: str = "60/minute"
+    RATE_LIMIT_TOKENS: str = "30/minute"
+    MAX_CONVERSATION_COST_USD: float | None = None
+
+    # Redis caching (graceful TTL in-memory fallback when Redis is unavailable)
+    REDIS_URL: str | None = "redis://localhost:6379/0"
+    CACHE_ENABLED: bool = True
+    CACHE_TTL_SECONDS: int = 300
+    CACHE_PREFIX: str = "riot"
 
     # Long-term conversational memory / summarization thresholds
     SUMMARY_ENABLED: bool = True

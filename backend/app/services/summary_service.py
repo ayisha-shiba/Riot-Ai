@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.models.message import Message
+from app.services.cache_service import cache_service
 from app.services.conversation_service import (
     get_conversation,
     get_unsummarized_messages,
@@ -173,6 +174,7 @@ async def maybe_summarize_conversation(
                 summary=new_summary,
                 last_message_id=checkpoint_id,
             )
+            await cache_service.invalidate_conversation(conversation_id)
         except Exception:
             await db.rollback()
             raise

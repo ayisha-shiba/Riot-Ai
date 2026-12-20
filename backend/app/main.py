@@ -7,12 +7,19 @@ import time
 
 from fastapi import FastAPI, Request, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from google.genai import errors
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.security import (
+    assess_prompt_injection,
+    build_cache_key,
+    extract_client_scope,
+    install_log_redaction,
+    verify_api_access,
+)
 from app.schemas.chat import (
     ChatRequest,
     ConversationDetailResponse,
@@ -24,6 +31,7 @@ from app.schemas.chat import (
     TokenCountRequest,
     TokenCountResponse,
 )
+from app.services.cache_service import cache_service
 from app.services.conversation_service import (
     create_conversation,
     get_all_conversations,
@@ -50,23 +58,26 @@ from app.services.token_service import (
     count_tokens_with_gemini,
     estimate_tokens,
 )
-from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi import Limiter
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 
 limiter = Limiter(key_func=get_remote_address)
 
 logging.basicConfig(level=logging.INFO)
+install_log_redaction()
 logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    await cache_service.init()
     start_summary_worker()
     try:
         yield
     finally:
         await stop_summary_worker()
+        await cache_service.close()
 
 
 app = FastAPI(
@@ -76,19 +87,39 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+async def _custom_rate_limit_handler(_request: Request, exc: RateLimitExceeded):
+    return JSONResponse(
+        status_code=429,
+        content={
+            "detail": f"Rate limit exceeded ({exc.detail}). Please slow down and try again shortly."
+        },
+        headers={"Retry-After": "60"},
+    )
+
+
 app.state.limiter = limiter
 app.add_exception_handler(
     RateLimitExceeded,
-    _rate_limit_exceeded_handler,
+    _custom_rate_limit_handler,
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=settings.CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
 
 
 def _format_error_detail(exc: Exception) -> str:
@@ -113,18 +144,34 @@ async def health_check():
     return {"status": "healthy"}
 
 
-@app.post("/api/v1/chat/stream")
-@limiter.limit("10/minute")
+@app.post("/api/v1/chat/stream", dependencies=[Depends(verify_api_access)])
+@limiter.limit(settings.RATE_LIMIT_CHAT)
 async def stream_chat(
     request: Request,
     chat_request: ChatRequest,
     db: AsyncSession = Depends(get_db),
 ):
+    # 0. Request validation & prompt-injection defense
+    if len(chat_request.message) > settings.MAX_REQUEST_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Message exceeds maximum allowed length ({settings.MAX_REQUEST_CHARS} characters).",
+        )
+
+    assessment = assess_prompt_injection(chat_request.message)
+    if assessment.risk_level == "high" and settings.PROMPT_INJECTION_BLOCK_MODE:
+        raise HTTPException(
+            status_code=400,
+            detail="Request blocked by prompt-injection safety filter.",
+        )
+
+    safe_user_message = assessment.sanitized_text
+
     # 1. Create or retrieve conversation
     if chat_request.conversation_id is None:
         conversation = await create_conversation(
             db,
-            title=chat_request.message[:30],
+            title=safe_user_message[:30],
         )
     else:
         conversation = await get_conversation(
@@ -137,6 +184,15 @@ async def stream_chat(
                 status_code=404,
                 detail="Conversation not found",
             )
+
+        # Enforce optional per-conversation API cost cap before calling Gemini
+        if settings.MAX_CONVERSATION_COST_USD is not None:
+            current_usage = await get_conversation_token_usage(db, conversation.id)
+            if current_usage["total_cost_usd"] >= settings.MAX_CONVERSATION_COST_USD:
+                raise HTTPException(
+                    status_code=402,
+                    detail="Conversation cost limit reached. Start a new chat or raise MAX_CONVERSATION_COST_USD.",
+                )
 
     conversation_id = conversation.id
     conversation_summary = conversation.summary
@@ -157,13 +213,14 @@ async def stream_chat(
         for message in unsummarized_messages
     ]
 
-    # 3. Save current user message
+    # 3. Save current user message and invalidate cached views
     await save_message(
         db,
         conversation_id,
         "user",
-        chat_request.message,
+        safe_user_message,
     )
+    await cache_service.invalidate_conversation(conversation_id)
 
     # 4. Generate streamed response
     async def event_generator():
@@ -175,7 +232,7 @@ async def stream_chat(
         started_at = time.perf_counter()
 
         stream_iter = stream_langchain_response_with_usage(
-            message=chat_request.message,
+            message=safe_user_message,
             history=history,
             summary=conversation_summary,
             prompt_template=chat_request.prompt_template,
@@ -277,6 +334,10 @@ async def stream_chat(
                 },
                 "chunk_count": chunk_count,
                 "latency_ms": latency_ms,
+                "security": {
+                    "risk_level": assessment.risk_level,
+                    "flags": list(assessment.flags),
+                },
                 **token_usage_meta,
             }
 
@@ -288,6 +349,7 @@ async def stream_chat(
                 assistant_text,
                 metadata=assistant_metadata,
             )
+            await cache_service.invalidate_conversation(conversation_id)
 
             # 6. Offload summarization to the background worker if threshold is reached
             unsummarized_contents = [
@@ -364,8 +426,11 @@ async def stream_chat(
 @app.get(
     "/api/v1/conversations",
     response_model=list[ConversationResponse],
+    dependencies=[Depends(verify_api_access)],
 )
+@limiter.limit(settings.RATE_LIMIT_READ)
 async def list_conversations(
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     return await get_all_conversations(db)
@@ -374,11 +439,24 @@ async def list_conversations(
 @app.get(
     "/api/v1/conversations/{conversation_id}",
     response_model=ConversationDetailResponse,
+    dependencies=[Depends(verify_api_access)],
 )
+@limiter.limit(settings.RATE_LIMIT_READ)
 async def retrieve_conversation(
+    request: Request,
     conversation_id: int,
     db: AsyncSession = Depends(get_db),
 ):
+    scope = extract_client_scope(request)
+    cache_key = build_cache_key(
+        "conv_detail",
+        f"conv_{conversation_id}_{scope}",
+        str(conversation_id),
+    )
+    cached = await cache_service.get_json(cache_key)
+    if cached is not None:
+        return cached
+
     conversation = await get_conversation(
         db, conversation_id
     )
@@ -401,26 +479,51 @@ async def retrieve_conversation(
         total_message_count=len(messages),
     )
 
-    return {
+    payload = {
         "id": conversation.id,
         "title": conversation.title,
         "summary": conversation.summary,
         "summary_last_message_id": conversation.summary_last_message_id,
         "created_at": conversation.created_at,
         "updated_at": conversation.updated_at,
-        "messages": messages,
+        "messages": [
+            {
+                "id": m.id,
+                "conversation_id": m.conversation_id,
+                "role": m.role,
+                "content": m.content,
+                "metadata": m.metadata_,
+                "created_at": m.created_at,
+            }
+            for m in messages
+        ],
         "token_usage": token_usage,
     }
+    await cache_service.set_json(cache_key, payload)
+    return payload
 
 
 @app.get(
     "/api/v1/conversations/{conversation_id}/usage",
     response_model=ConversationTokenUsageResponse,
+    dependencies=[Depends(verify_api_access)],
 )
+@limiter.limit(settings.RATE_LIMIT_READ)
 async def retrieve_conversation_usage(
+    request: Request,
     conversation_id: int,
     db: AsyncSession = Depends(get_db),
 ):
+    scope = extract_client_scope(request)
+    cache_key = build_cache_key(
+        "conv_usage",
+        f"conv_{conversation_id}_{scope}",
+        str(conversation_id),
+    )
+    cached = await cache_service.get_json(cache_key)
+    if cached is not None:
+        return cached
+
     conversation = await get_conversation(db, conversation_id)
     if conversation is None:
         raise HTTPException(
@@ -428,14 +531,19 @@ async def retrieve_conversation_usage(
             detail="Conversation not found",
         )
 
-    return await get_conversation_token_usage(db, conversation_id)
+    usage = await get_conversation_token_usage(db, conversation_id)
+    await cache_service.set_json(cache_key, usage)
+    return usage
 
 
 @app.post(
     "/api/v1/tokens/count",
     response_model=TokenCountResponse,
+    dependencies=[Depends(verify_api_access)],
 )
+@limiter.limit(settings.RATE_LIMIT_TOKENS)
 async def count_tokens_endpoint(
+    request: Request,
     payload: TokenCountRequest,
 ):
     tiktoken_estimate = estimate_tokens(payload.text)
@@ -461,26 +569,69 @@ async def count_tokens_endpoint(
         },
     }
 
+
+@app.get(
+    "/api/v1/security/status",
+    dependencies=[Depends(verify_api_access)],
+)
+@limiter.limit(settings.RATE_LIMIT_READ)
+async def get_security_status(request: Request):
+    return {
+        "environment": settings.APP_ENV,
+        "auth_required": bool(settings.API_ACCESS_TOKEN),
+        "prompt_injection_block_mode": settings.PROMPT_INJECTION_BLOCK_MODE,
+        "max_request_chars": settings.MAX_REQUEST_CHARS,
+        "rate_limits": {
+            "chat": settings.RATE_LIMIT_CHAT,
+            "read": settings.RATE_LIMIT_READ,
+            "tokens": settings.RATE_LIMIT_TOKENS,
+        },
+        "cost_controls": {
+            "max_conversation_cost_usd": settings.MAX_CONVERSATION_COST_USD,
+            "max_input_tokens": settings.MAX_INPUT_TOKENS,
+            "max_output_tokens": settings.MAX_OUTPUT_TOKENS,
+        },
+        "cache": cache_service.stats(),
+    }
+
+
 @app.get(
     "/api/v1/config/llm",
     response_model=LLMConfigInfoResponse,
+    dependencies=[Depends(verify_api_access)],
 )
-async def get_llm_config():
-    return get_model_capabilities(settings.GEMINI_MODEL)
+@limiter.limit(settings.RATE_LIMIT_READ)
+async def get_llm_config(request: Request):
+    cache_key = build_cache_key("llm_config", "global", settings.GEMINI_MODEL)
+    cached = await cache_service.get_json(cache_key)
+    if cached is not None:
+        return cached
+
+    caps = get_model_capabilities(settings.GEMINI_MODEL)
+    await cache_service.set_json(cache_key, caps)
+    return caps
 
 
 @app.post(
     "/api/v1/chat/structured",
     response_model=RIOTStructuredResponse,
+    dependencies=[Depends(verify_api_access)],
 )
-@limiter.limit("10/minute")
+@limiter.limit(settings.RATE_LIMIT_CHAT)
 async def structured_chat(
     request: Request,
     chat_request: ChatRequest,
 ):
+    assessment = assess_prompt_injection(chat_request.message)
+    if assessment.risk_level == "high" and settings.PROMPT_INJECTION_BLOCK_MODE:
+        raise HTTPException(
+            status_code=400,
+            detail="Request blocked by prompt-injection safety filter.",
+        )
+
     try:
         result = await generate_structured_langchain_response(
-            message=chat_request.message,
+            message=assessment.sanitized_text,
             prompt_template=chat_request.prompt_template,
             generation_config=chat_request.generation_config,
         )
@@ -497,8 +648,9 @@ async def structured_chat(
 @app.post(
     "/api/v1/chat/structured/detailed",
     response_model=StructuredChatDetailedResponse,
+    dependencies=[Depends(verify_api_access)],
 )
-@limiter.limit("10/minute")
+@limiter.limit(settings.RATE_LIMIT_CHAT)
 async def structured_chat_detailed(
     request: Request,
     chat_request: ChatRequest,
@@ -506,10 +658,18 @@ async def structured_chat_detailed(
 ):
     started_at = time.perf_counter()
 
+    assessment = assess_prompt_injection(chat_request.message)
+    if assessment.risk_level == "high" and settings.PROMPT_INJECTION_BLOCK_MODE:
+        raise HTTPException(
+            status_code=400,
+            detail="Request blocked by prompt-injection safety filter.",
+        )
+    safe_user_message = assessment.sanitized_text
+
     if chat_request.conversation_id is None:
         conversation = await create_conversation(
             db,
-            title=chat_request.message[:30],
+            title=safe_user_message[:30],
         )
     else:
         conversation = await get_conversation(db, chat_request.conversation_id)
@@ -518,6 +678,14 @@ async def structured_chat_detailed(
                 status_code=404,
                 detail="Conversation not found",
             )
+
+        if settings.MAX_CONVERSATION_COST_USD is not None:
+            current_usage = await get_conversation_token_usage(db, conversation.id)
+            if current_usage["total_cost_usd"] >= settings.MAX_CONVERSATION_COST_USD:
+                raise HTTPException(
+                    status_code=402,
+                    detail="Conversation cost limit reached. Start a new chat or raise MAX_CONVERSATION_COST_USD.",
+                )
 
     conversation_id = conversation.id
     conversation_summary = conversation.summary
@@ -533,11 +701,12 @@ async def structured_chat_detailed(
         for msg in unsummarized_messages
     ]
 
-    await save_message(db, conversation_id, "user", chat_request.message)
+    await save_message(db, conversation_id, "user", safe_user_message)
+    await cache_service.invalidate_conversation(conversation_id)
 
     try:
         result = await generate_structured_langchain_response(
-            message=chat_request.message,
+            message=safe_user_message,
             history=history,
             summary=conversation_summary,
             prompt_template=chat_request.prompt_template,

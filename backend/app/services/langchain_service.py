@@ -8,6 +8,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from pydantic import ValidationError
 
 from app.core.config import settings
+from app.core.security import sanitize_untrusted_text
 from app.schemas.chat import GenerationConfig, RIOTStructuredResponse
 from app.services.prompt_service import (
     RIOT_SYSTEM_PROMPT,
@@ -221,11 +222,7 @@ def build_memory_messages(summary: str | None) -> list[SystemMessage]:
     if not summary or not summary.strip():
         return []
 
-    safe_summary = (
-        summary.strip()
-        .replace("<CONVERSATION_MEMORY>", "[CONVERSATION_MEMORY]")
-        .replace("</CONVERSATION_MEMORY>", "[/CONVERSATION_MEMORY]")
-    )
+    safe_summary = sanitize_untrusted_text(summary.strip())
 
     return [
         SystemMessage(
@@ -240,11 +237,11 @@ def build_memory_messages(summary: str | None) -> list[SystemMessage]:
 
 
 def format_chat_history(history: list[dict]):
-    """Convert database messages into LangChain messages."""
+    """Convert database messages into sanitized LangChain messages."""
     formatted_history = []
     for item in history:
         role = item["role"]
-        content = item["content"]
+        content = sanitize_untrusted_text(item["content"])
         if role in ("user", "human"):
             formatted_history.append(HumanMessage(content=content))
         elif role in ("assistant", "ai"):
